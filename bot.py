@@ -122,8 +122,8 @@ async def _get_or_create_forum_tags(forum_channel: discord.ForumChannel, tag_nam
                 result.append(new_tag)
                 existing[key] = new_tag
             except (discord.Forbidden, discord.HTTPException):
-                pass 
-    return result[:5] 
+                pass
+    return result[:5]
 
 async def _find_matching_tag(forum_channel: discord.ForumChannel, target_name: str):
     """ค้นหา Tag ที่ตรงหรือใกล้เคียงกับชื่อที่ระบุ โดยไม่สร้างใหม่ (ใช้สำหรับตอนกดจบเควส)"""
@@ -131,14 +131,14 @@ async def _find_matching_tag(forum_channel: discord.ForumChannel, target_name: s
     if not tags:
         return None
     target_key = target_name.lower().strip()
-    
+
     for tag in tags:
         if tag.name.lower().strip() == target_key:
             return tag
     for tag in tags:
         if tag.name.lower().startswith(target_key):
             return tag
-            
+
     keywords = ["จบเควส", "จบ", "เควสแล้ว", "จบแล้ว", "complete", "done", "finished"]
     for kw in keywords:
         for tag in tags:
@@ -178,7 +178,7 @@ class EditTimeModal(discord.ui.Modal, title="เลื่อน / แก้ไ�
         await interaction.response.defer(ephemeral=True)
         message = interaction.message
         thread = interaction.channel
-        
+
         old_content = message.content
         lines = old_content.split('\n')
         new_lines = []
@@ -188,21 +188,45 @@ class EditTimeModal(discord.ui.Modal, title="เลื่อน / แก้ไ�
             else:
                 new_lines.append(line)
         new_content = '\n'.join(new_lines)
-        
+
         history_line = f"✏️ **แก้ไขเวลาล่าสุด:** {self.new_schedule.value} (โดย {interaction.user.display_name})"
         hist_lines = new_content.split('\n')
         hist_lines = [l for l in hist_lines if not l.startswith("✏️ **แก้ไขเวลาล่าสุด:**")]
         hist_lines.append(history_line)
         new_content = '\n'.join(hist_lines)
-        
+
         try:
             await message.edit(content=new_content)
-            await interaction.followup.send(
-                "✅ แก้ไขเวลานัดหมายเรียบร้อยแล้ว!\n💡 สามารถแก้ไขได้อีกครั้งได้ตลอดเลยครับ",
-                ephemeral=True
-            )
         except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาดในการอัปเดต: {e}", ephemeral=True)
+            return
+
+        # อัปเดตเวลานำหน้าชื่อกระทู้ให้ตรงกับเวลาใหม่ด้วย
+        # - ถ้ามี [เวลา] นำหน้าอยู่แล้ว จะแทนที่ด้วยเวลาใหม่
+        # - ถ้าไม่มี จะเติม [เวลาใหม่] นำหน้า
+        # - รักษา prefix [✅ จบแล้ว] ไว้ (ถ้าเคยกดจบเควสแล้ว)
+        if isinstance(thread, discord.Thread):
+            raw_name = thread.name or ""
+            done_prefix = ""
+            rest = raw_name
+            done_m = re.match(r"^\[✅ จบแล้ว\]\s*", rest)
+            if done_m:
+                done_prefix = done_m.group(0)
+                rest = rest[done_m.end():]
+            bracket_m = re.match(r"^\[[^\[\]]*\]\s*", rest)
+            if bracket_m:
+                rest = rest[bracket_m.end():]
+            new_thread_name = f"{done_prefix}[{self.new_schedule.value.strip()}] {rest}"[:100]
+            if new_thread_name != raw_name:
+                try:
+                    await thread.edit(name=new_thread_name)
+                except Exception:
+                    pass
+
+        await interaction.followup.send(
+            "✅ แก้ไขเวลานัดหมายเรียบร้อยแล้ว!\n💡 สามารถแก้ไขได้อีกครั้งได้ตลอดเลยครับ",
+            ephemeral=True
+        )
 
 class EditTimeView(discord.ui.View):
     def __init__(self):
@@ -217,7 +241,7 @@ class EditTimeView(discord.ui.View):
         config = get_guild_config(interaction.guild_id)
         dm_role_id = config.get("dm_role_id")
         is_dm = bool(dm_role_id) and any(role.id == int(dm_role_id) for role in interaction.user.roles)
-        
+
         is_owner = False
         content = interaction.message.content or ""
         for line in content.split('\n'):
@@ -226,7 +250,7 @@ class EditTimeView(discord.ui.View):
                 if match and match.group(1) == str(interaction.user.id):
                     is_owner = True
                 break
-                
+
         if not (is_owner or is_dm):
             await interaction.response.send_message(
                 "❌ คุณไม่ใช่ผู้จองเควสนี้ หรือไม่ใช่ DM ไม่สามารถแก้ไขเวลาได้ครับ",
@@ -243,10 +267,10 @@ class EditTimeView(discord.ui.View):
     async def end_quest_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         config = get_guild_config(interaction.guild_id)
         dm_role_id = config.get("dm_role_id")
-        
+
         is_dm = bool(dm_role_id) and any(role.id == int(dm_role_id) for role in interaction.user.roles)
         has_extra_role = any(role.id in EXTRA_END_QUEST_ROLES for role in interaction.user.roles)
-        
+
         is_owner = False
         content = interaction.message.content or ""
         for line in content.split('\n'):
@@ -255,19 +279,19 @@ class EditTimeView(discord.ui.View):
                 if match and match.group(1) == str(interaction.user.id):
                     is_owner = True
                 break
-                
+
         if not (is_dm or is_owner or has_extra_role):
             await interaction.response.send_message(
                 "❌ ปุ่มนี้ใช้ได้เฉพาะ DM, ผู้จองเควส, หรือผู้มีสิทธิ์เท่านั้น",
                 ephemeral=True
             )
             return
-            
-        await interaction.response.defer(ephemeral=False) 
-        
+
+        await interaction.response.defer(ephemeral=False)
+
         thread = interaction.channel
         old_name = thread.name
-        
+
         forum = getattr(thread, "parent", None)
         if isinstance(forum, discord.ForumChannel):
             end_tag = await _find_matching_tag(forum, "✅ จบเควสแล้ว")
@@ -280,14 +304,14 @@ class EditTimeView(discord.ui.View):
                         await thread.edit(applied_tags=current_tags[:5])
                     except Exception:
                         pass
-                        
+
         if not old_name.startswith("[✅ จบแล้ว]"):
             new_name = f"[✅ จบแล้ว] {old_name}"[:100]
             try:
                 await thread.edit(name=new_name)
             except Exception:
                 pass
-                
+
         await interaction.followup.send(
             f"✅ **เควสจบเรียบร้อยแล้ว!** ขอบคุณที่ร่วมเล่นครับ 🎉",
             ephemeral=False,
@@ -391,14 +415,14 @@ class BookingModal(discord.ui.Modal, title="จองเควส"):
     async def on_submit(self, interaction: discord.Interaction):
         config = get_guild_config(interaction.guild_id)
         join_forum_id = config.get("quest_join_forum_id")
-        
+
         if not join_forum_id:
             await interaction.response.send_message(
                 "❌ เซิร์ฟเวอร์นี้ยังไม่ได้ตั้งค่าห้อง Join เควส — ให้ผู้ดูแลใช้คำสั่ง /setup ก่อน",
                 ephemeral=True,
             )
             return
-            
+
         join_forum = interaction.client.get_channel(int(join_forum_id))
         if not isinstance(join_forum, discord.ForumChannel):
             await interaction.response.send_message(
@@ -406,12 +430,12 @@ class BookingModal(discord.ui.Modal, title="จองเควส"):
                 ephemeral=True,
             )
             return
-            
+
         await interaction.response.defer(ephemeral=True)
-        
+
         schedule_text = self.schedule.value.strip() if self.schedule.value else ""
         schedule_display = schedule_text if schedule_text else "⏳ ยังไม่ระบุเวลา (จะแจ้งภายหลัง)"
-        
+
         content = (
             f"📥 **บันทึกการจองเควส:** {self.quest_title}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -420,7 +444,7 @@ class BookingModal(discord.ui.Modal, title="จองเควส"):
             f"⚔️ **เลเวลที่แนะนำ:** {self.recommended_level}\n\n"
             f"📜 **รายละเอียดเควส:**\n{self.quest_description}"
         )
-        
+
         file_to_send = None
         if self.image_url:
             try:
@@ -433,33 +457,33 @@ class BookingModal(discord.ui.Modal, title="จองเควส"):
                             content += f"\n\n{self.image_url}"
             except Exception:
                 content += f"\n\n{self.image_url}"
-                
+
         # หากผู้เล่นกรอกเวลา ให้แสดงเวลาไว้หน้าชื่อกระทู้ด้วย
         if schedule_text:
             thread_name = f"[{schedule_text}] {self.quest_title} - {interaction.user.display_name}"[:100]
         else:
             thread_name = f"{self.quest_title} - {interaction.user.display_name}"[:100]
-            
+
         kwargs = {
             "name": thread_name,
             "content": content,
             "allowed_mentions": discord.AllowedMentions(users=[interaction.user]),
             "view": EditTimeView()
         }
-        
+
         if self.selected_tags:
             applied_tags = await _get_or_create_forum_tags(join_forum, self.selected_tags)
         else:
             applied_tags = []
-            
+
         if not applied_tags:
             applied_tags = _pick_forum_tags(join_forum)
         if applied_tags:
             kwargs["applied_tags"] = applied_tags
-            
+
         if file_to_send:
             kwargs["file"] = file_to_send
-            
+
         await join_forum.create_thread(**kwargs)
         await interaction.followup.send("✅ ส่งคำขอจองเควสสำเร็จแล้ว! รอ DM ติดต่อกลับได้เลย", ephemeral=True)
 
@@ -482,7 +506,7 @@ class BookingView(discord.ui.View):
         quest_description = "-"
         recommended_level = "ไม่ระบุ"
         image_url = None
-        
+
         if message.content:
             lines = message.content.split('\n')
             for line in lines:
@@ -496,14 +520,14 @@ class BookingView(discord.ui.View):
                 if desc_lines and desc_lines[-1].startswith(("http://", "https://")):
                     desc_lines.pop()
                     quest_description = "\n".join(desc_lines).strip()
-                    
+
         if message.attachments:
             image_url = message.attachments[0].url
         else:
             last_line = message.content.split('\n')[-1].strip()
             if last_line.startswith(("http://", "https://")):
                 image_url = last_line
-                
+
         config = get_guild_config(interaction.guild_id)
         if not config.get("quest_join_forum_id"):
             await interaction.response.send_message(
@@ -511,7 +535,7 @@ class BookingView(discord.ui.View):
                 ephemeral=True,
             )
             return
-            
+
         view = TagSelectView(quest_title, quest_description, recommended_level, image_url)
         await interaction.response.send_message(
             "📋 **ขั้นตอนที่ 1/2: เลือก Tag สำหรับเควสนี้**\n"
@@ -612,12 +636,12 @@ async def show_config(interaction: discord.Interaction):
             ephemeral=True,
         )
         return
-        
+
     join_forum_id = config.get("quest_join_forum_id")
     dm_role_id = config.get("dm_role_id")
     join_forum = interaction.client.get_channel(int(join_forum_id)) if join_forum_id else None
     dm_role = interaction.guild.get_role(int(dm_role_id)) if dm_role_id else None
-    
+
     lines = ["📋 **การตั้งค่าปัจจุบันของเซิร์ฟเวอร์นี้:**\n"]
     lines.append(f"📌 ห้อง Join เควส: {join_forum.mention if join_forum else '❌ ไม่พบห้อง (ตั้งค่าใหม่ด้วย /setup)'}")
     lines.append(f"👑 DM Role: {dm_role.mention if dm_role else '❌ ไม่พบ Role (ตั้งค่าใหม่ด้วย /setup)'}")
@@ -670,7 +694,7 @@ async def create_quest(
 ):
     board_forum = quest_board
     await interaction.response.defer(ephemeral=True)
-    
+
     content = (
         f"📌 **เควส:** {title}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -679,7 +703,7 @@ async def create_quest(
         f"👑 **DM:** {dm_name}\n\n"
         f"📜 **รายละเอียด:**\n{description}"
     )
-    
+
     file_to_send = None
     if image_file:
         if any(image_file.filename.lower().endswith(ext) for ext in ['.png', '.jpg', '.jpeg', '.gif', '.webp']):
@@ -696,13 +720,13 @@ async def create_quest(
                             content += f"\n\n{image_url}"
             except Exception:
                 content += f"\n\n{image_url}"
-                
+
     kwargs = {
         "name": title,
         "content": content,
         "view": BookingView()
     }
-    
+
     if quest_tag:
         try:
             tag_id = int(quest_tag)
@@ -712,12 +736,12 @@ async def create_quest(
             applied_tags = _pick_forum_tags(board_forum)
     else:
         applied_tags = _pick_forum_tags(board_forum)
-        
+
     if applied_tags:
         kwargs["applied_tags"] = applied_tags
     if file_to_send:
         kwargs["file"] = file_to_send
-        
+
     await board_forum.create_thread(**kwargs)
     await interaction.followup.send(f"✅ สร้างเควสในห้อง {board_forum.mention} เรียบร้อยแล้ว", ephemeral=True)
 
@@ -730,7 +754,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     original = getattr(error, "original", error)
     print(f"[Command Error] {type(original).__name__}: {original!r}")
     traceback.print_exception(type(original), original, original.__traceback__)
-    
+
     if isinstance(error, app_commands.MissingRole):
         msg = "⛔ คุณไม่มีสิทธิ์ใช้คำสั่งนี้"
     elif isinstance(error, app_commands.MissingPermissions):
@@ -753,7 +777,7 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             f"รายละเอียด: {error_msg}\n\n"
             f"กรุณาส่งข้อความนี้ (พร้อม log ใน Terminal) ให้ผู้พัฒนาเพื่อตรวจสอบต่อ"
         )
-        
+
     if interaction.response.is_done():
         await interaction.followup.send(msg, ephemeral=True)
     else:
