@@ -2,6 +2,8 @@ import os
 import json
 import re
 import io
+import time
+import asyncio
 import traceback
 import aiohttp
 import discord
@@ -57,6 +59,40 @@ def update_guild_config(guild_id: int, **kwargs):
 
 
 # ============================================================
+# 🛟 กัน Rate Limit 429 (Too Many Requests / Global Rate Limit)
+# ============================================================
+# สาเหตุที่เจอบ่อย: รันบอทพร้อมกันหลายตัว, กด !sync/!clear_sync รัว,
+# ปุ่มกดซ้ำจน error handler ส่งข้อความซ้ำ ๆ, สร้างกระทู้/ติด tag รัว ๆ
+# กลไกตรงนี้:
+#   1) call_api() เรียก API แล้วถ้าเจอ 429 จะนอนตาม Retry-After แล้วลองใหม่เอง
+#   2) throttle_error_send() กัน error handler ส่งข้อความ ephemeral ซ้ำเป็นชุด ๆ
+_RL_SEND_LOG = {}
+
+async def call_api(func, *args, label: str = "api", retries: int = 4, **kwargs):
+    """เรียก Discord API พร้อม retry เมื่อโดน 429 โดยนอนตาม retry_after ที่ Discord ส่งมา"""
+    for attempt in range(retries):
+        try:
+            return await func(*args, **kwargs)
+        except discord.HTTPException as e:
+            if getattr(e, "status", None) == 429 and attempt < retries - 1:
+                retry_after = getattr(e, "retry_after", None)
+                wait = min(max(float(retry_after) if retry_after is not None else 3.0, 1.0), 30.0)
+                print(f"[429] {label} ถูกจำกัดชั่วคราว รอ {wait:.1f} วินาที แล้วลองใหม่ (ครั้งที่ {attempt + 1}/{retries})")
+                await asyncio.sleep(wait)
+                continue
+            raise
+
+def throttle_error_send(key: str, cooldown: int = 30) -> bool:
+    """คืน True ถ้าควรส่งข้อความ error นี้ตอนนี้; False = เพิ่งส่งไปเมื่อเร็ว ๆ ให้แค่ log ใน Terminal"""
+    now = time.time()
+    last = _RL_SEND_LOG.get(key, 0.0)
+    if now - last < cooldown:
+        return False
+    _RL_SEND_LOG[key] = now
+    return True
+
+
+# ============================================================
 # 🚨 Helper: จัดการ error ที่เกิดจากปุ่ม (View)
 # ============================================================
 async def _handle_view_error(interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
@@ -80,6 +116,10 @@ async def _handle_view_error(interaction: discord.Interaction, error: Exception,
             f"กรุณาส่งข้อความนี้ (พร้อม log ใน Terminal) ให้ผู้พัฒนาเพื่อตรวจสอบต่อ"
         )
 
+    err_key = f"view:{getattr(item, 'custom_id', '?')}:{type(error).__name__}"
+    if not throttle_error_send(err_key, cooldown=30):
+        print(f"[Throttle] ข้ามการส่งข้อความ error ซ้ำของ {err_key}")
+        return
     try:
         if interaction.response.is_done():
             await interaction.followup.send(msg, ephemeral=True)
@@ -118,7 +158,7 @@ async def _get_or_create_forum_tags(forum_channel: discord.ForumChannel, tag_nam
             result.append(existing[key])
         else:
             try:
-                new_tag = await forum_channel.create_tag(name=str(name))
+                new_tag = await call_api(forum_channel.create_tag, name=str(name), label="create_tag")
                 result.append(new_tag)
                 existing[key] = new_tag
             except (discord.Forbidden, discord.HTTPException):
@@ -196,7 +236,7 @@ class EditTimeModal(discord.ui.Modal, title="เลื่อน / แก้ไ�
         new_content = '\n'.join(hist_lines)
 
         try:
-            await message.edit(content=new_content)
+            await call_api(message.edit, content=new_content, label="edit booking message")
         except Exception as e:
             await interaction.followup.send(f"❌ เกิดข้อผิดพลาดในการอัปเดต: {e}", ephemeral=True)
             return
@@ -219,7 +259,7 @@ class EditTimeModal(discord.ui.Modal, title="เลื่อน / แก้ไ�
             new_thread_name = f"{done_prefix}[{self.new_schedule.value.strip()}] {rest}"[:100]
             if new_thread_name != raw_name:
                 try:
-                    await thread.edit(name=new_thread_name)
+                    await call_api(thread.edit, name=new_thread_name, label="rename thread (edit time)")
                 except Exception:
                     pass
 
@@ -301,14 +341,14 @@ class EditTimeView(discord.ui.View):
                 if end_tag.id not in existing_ids:
                     current_tags.append(end_tag)
                     try:
-                        await thread.edit(applied_tags=current_tags[:5])
+                        await call_api(thread.edit, applied_tags=current_tags[:5], label="thread tags (end quest)")
                     except Exception:
                         pass
 
         if not old_name.startswith("[✅ จบแล้ว]"):
             new_name = f"[✅ จบแล้ว] {old_name}"[:100]
             try:
-                await thread.edit(name=new_name)
+                await call_api(thread.edit, name=new_name, label="rename thread (end quest)")
             except Exception:
                 pass
 
@@ -484,7 +524,7 @@ class BookingModal(discord.ui.Modal, title="จองเควส"):
         if file_to_send:
             kwargs["file"] = file_to_send
 
-        await join_forum.create_thread(**kwargs)
+        await call_api(join_forum.create_thread, label="create booking thread", **kwargs)
         await interaction.followup.send("✅ ส่งคำขอจองเควสสำเร็จแล้ว! รอ DM ติดต่อกลับได้เลย", ephemeral=True)
 
 
@@ -577,7 +617,7 @@ bot = QuestBot()
 async def sync(ctx):
     try:
         bot.tree.copy_global_to(guild=ctx.guild)
-        synced = await bot.tree.sync(guild=ctx.guild)
+        synced = await call_api(bot.tree.sync, guild=ctx.guild, label="tree.sync")
         await ctx.send(f"🔄 ซิงค์ Slash Commands ลงเซิร์ฟเวอร์ '{ctx.guild.name}' สำเร็จจำนวน {len(synced)} คำสั่ง")
     except Exception as e:
         await ctx.send(f"❌ เกิดข้อผิดพลาดในการซิงค์: {e}")
@@ -588,9 +628,9 @@ async def clear_sync(ctx):
     try:
         await ctx.send("🧹 กำลังล้าง Slash Command เก่าทั้งหมด...")
         bot.tree.clear_commands(guild=ctx.guild)
-        await bot.tree.sync(guild=ctx.guild)
+        await call_api(bot.tree.sync, guild=ctx.guild, label="tree.clear_sync")
         bot.tree.copy_global_to(guild=ctx.guild)
-        synced = await bot.tree.sync(guild=ctx.guild)
+        synced = await call_api(bot.tree.sync, guild=ctx.guild, label="tree.sync")
         await ctx.send(
             f"✅ ล้างและซิงค์ใหม่สำเร็จ จำนวน {len(synced)} คำสั่ง\n"
             f"⏳ รอประมาณ 1-2 นาทีให้ Discord อัปเดต แล้วค่อยลองใช้ Slash Command ใหม่นะครับ"
@@ -742,7 +782,7 @@ async def create_quest(
     if file_to_send:
         kwargs["file"] = file_to_send
 
-    await board_forum.create_thread(**kwargs)
+    await call_api(board_forum.create_thread, label="create quest thread", **kwargs)
     await interaction.followup.send(f"✅ สร้างเควสในห้อง {board_forum.mention} เรียบร้อยแล้ว", ephemeral=True)
 
 
@@ -778,6 +818,11 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             f"กรุณาส่งข้อความนี้ (พร้อม log ใน Terminal) ให้ผู้พัฒนาเพื่อตรวจสอบต่อ"
         )
 
+    err_key = f"cmd:{getattr(interaction.command, 'name', '?')}:{type(original).__name__}"
+    if not throttle_error_send(err_key, cooldown=60):
+        print(f"[Throttle] ข้ามการส่งข้อความ error ซ้ำของ {err_key}")
+        return
+
     if interaction.response.is_done():
         await interaction.followup.send(msg, ephemeral=True)
     else:
@@ -790,6 +835,11 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 if __name__ == "__main__":
     token = os.getenv("DISCORD_TOKEN")
     if token:
+        # คำเตือนสำคัญต่อ 429 Global Rate Limit:
+        # 1) เปิดบอทได้แค่หน่วยเดียวต่อ token — ถ้ามีหน้าต่าง/เซิร์ฟเวอร์เก่ารันค้างอยู่ให้ปิดก่อน
+        # 2) อย่ากด !sync / !clear_sync รัวในรอบเดียว
+        # 3) ถ้าเพิ่งโดน 429 ให้รอประมาณ 5-15 นาทีแล้วค่อยเปิดใหม่
+        print("ℹ️ ควรรันบอทนี้เพียงหน่วยเดียวต่อ DISCORD_TOKEN เพื่อกัน Global Rate Limit (429)")
         if HAS_MYSERVER:
             server_on()
         bot.run(token)
