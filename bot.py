@@ -7,6 +7,7 @@ import asyncio
 import traceback
 import aiohttp
 import discord
+import discord.http as discord_http
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -61,23 +62,38 @@ def update_guild_config(guild_id: int, **kwargs):
 # ============================================================
 # 🛟 กัน Rate Limit 429 (Too Many Requests / Global Rate Limit)
 # ============================================================
-# สาเหตุที่เจอบ่อย: รันบอทพร้อมกันหลายตัว, กด !sync/!clear_sync รัว,
-# ปุ่มกดซ้ำจน error handler ส่งข้อความซ้ำ ๆ, สร้างกระทู้/ติด tag รัว ๆ
-# กลไกตรงนี้:
-#   1) call_api() เรียก API แล้วถ้าเจอ 429 จะนอนตาม Retry-After แล้วลองใหม่เอง
-#   2) throttle_error_send() กัน error handler ส่งข้อความ ephemeral ซ้ำเป็นชุด ๆ
+# Discord แบ่ง 429 เป็น 2 แบบ:
+#  - ต่อ route (ห้อง/ปุ่มเดียว) discord.py จัดการ Retry-After ให้เองอยู่แล้ว
+#  - global (ทั้งบอทเกินเพดานรวม) discord.py จะยก HTTPException ทันที ไม่รอเอง
+#    ซึ่งตรงกับ error log "exceeding global rate limits"
+# ชุดกลไกตรงนี้:
+#   1) _install_global_http_guard() ครอบทุก request ที่ออกจาก HTTPClient
+#      — เว้นจังหวะกัน burst และ retry บน global 429 ตาม retry_after
+#   2) call_api() wrapper log สำหรับจุดสำคัญ (retry จริงทำที่ global guard แล้ว)
+#   3) throttle_error_send() กัน error handler ส่งข้อความซ้ำเป็นชุด ๆ
+# สาเหตุที่เจอบ่อย: รันบอทพร้อมกันหลายตัวด้วย token เดียวกัน,
+# กด !sync/!clear_sync รัว, ปุ่มกดซ้ำจน error ส่งข้อความซ้ำ, burst การสร้างกระทู้/tag
 _RL_SEND_LOG = {}
 
-async def call_api(func, *args, label: str = "api", retries: int = 4, **kwargs):
-    """เรียก Discord API พร้อม retry เมื่อโดน 429 โดยนอนตาม retry_after ที่ Discord ส่งมา"""
-    for attempt in range(retries):
+# --- จังหวะ global request guard ---
+_HTTP_GAP = 0.10           # วินาทีขั้นต่ำระหว่าง request (ประมาณไม่เกิน 10 req/s)
+_HTTP_CONCURRENCY = 6      # request พร้อมกันสูงสุดต่อครั้ง
+_HTTP_429_RETRIES = 5      # จำนวนครั้งลองใหม่เมื่อเจอ 429 global
+_LAST_HTTP_TS = 0.0
+_http_sem = asyncio.Semaphore(_HTTP_CONCURRENCY)
+_http_gap_lock = asyncio.Lock()
+
+
+async def call_api(func, *args, label: str = "api", retries: int = 1, **kwargs):
+    """Wrapper สำหรับจุดสำคัญ (log ชัดเจน); การ retry 429 จริงทำที่ global HTTP guard"""
+    for attempt in range(max(1, retries)):
         try:
             return await func(*args, **kwargs)
         except discord.HTTPException as e:
             if getattr(e, "status", None) == 429 and attempt < retries - 1:
                 retry_after = getattr(e, "retry_after", None)
                 wait = min(max(float(retry_after) if retry_after is not None else 3.0, 1.0), 30.0)
-                print(f"[429] {label} ถูกจำกัดชั่วคราว รอ {wait:.1f} วินาที แล้วลองใหม่ (ครั้งที่ {attempt + 1}/{retries})")
+                print(f"[429] {label} รอ {wait:.1f} วินาที แล้วลองใหม่ (ครั้งที่ {attempt + 1}/{retries})")
                 await asyncio.sleep(wait)
                 continue
             raise
@@ -90,6 +106,100 @@ def throttle_error_send(key: str, cooldown: int = 30) -> bool:
         return False
     _RL_SEND_LOG[key] = now
     return True
+
+
+def _install_global_http_guard() -> None:
+    """ครอบ discord.http.HTTPClient.request ทุกเมธอด:
+    - เว้นระยะห่างระหว่าง request เพื่อกัน burst ที่ชน global limit
+    - เจอ 429 (รวม global) จะนอนตาม retry_after แล้วลองใหม่ ไม่ยก error ทันที"""
+    try:
+        client_cls = discord_http.HTTPClient
+        original_request = client_cls.request
+    except AttributeError:
+        print("[RateLimit] ไม่พบ discord.http.HTTPClient.request — ข้าม global guard (ใช้ call_api เฉพาะจุดแทน)")
+        return
+
+    def _is_interaction_route(route) -> bool:
+        # interaction callback / modal / autocomplete / followup webhook ต้องตอบภายใน ~3 วินาที
+        # ห้ามต่อคิวรอแบบ bulk request ไม่งั้น Discord ขึ้น "แอปพลิเคชันไม่ตอบสนองในเวลาที่กำหนด"
+        path = getattr(route, "path", "") or ""
+        return "/interactions/" in path or "/webhooks/" in path
+
+    async def guarded_request(self, route, *args, **kwargs):
+        global _LAST_HTTP_TS
+        method = getattr(route, "method", "?")
+        path = getattr(route, "path", "?")
+        label = f"{method} {path}"
+        urgent = _is_interaction_route(route)
+
+        if urgent:
+            # ข้าม queue ทันที: interaction ถ้าเลย 3 วินาทีจะหมดอายุ (Discord จะแจ้งว่าไม่ตอบสนอง)
+            return await original_request(self, route, *args, **kwargs)
+
+        async with _http_sem:
+            async with _http_gap_lock:
+                loop = asyncio.get_running_loop()
+                gap = loop.time() - _LAST_HTTP_TS
+                if gap < _HTTP_GAP:
+                    await asyncio.sleep(_HTTP_GAP - gap)
+                _LAST_HTTP_TS = loop.time()
+
+            for attempt in range(_HTTP_429_RETRIES):
+                try:
+                    return await original_request(self, route, *args, **kwargs)
+                except discord.HTTPException as e:
+                    if getattr(e, "status", None) != 429:
+                        raise
+                    if attempt >= _HTTP_429_RETRIES - 1:
+                        raise
+                    retry_after = getattr(e, "retry_after", None)
+                    try:
+                        wait = float(retry_after) if retry_after is not None else 5.0
+                    except (TypeError, ValueError):
+                        wait = 5.0
+                    wait = min(max(wait, 1.0), 60.0)
+                    print(f"[429-global] {label} ถูกจำกัดชั่วคราว รอ {wait:.1f} วินาที "
+                          f"แล้วลองใหม่ (ครั้งที่ {attempt + 1}/{_HTTP_429_RETRIES})")
+                    await asyncio.sleep(wait)
+
+    client_cls.request = guarded_request
+    print("[RateLimit] ติดตั้ง global HTTP guard เรียบร้อย (เว้นจังหวะ request + retry บน 429 ทุกจุด)")
+
+
+_install_global_http_guard()
+
+
+# --- ตรวจว่ามีบอทอีกตัวรันซ้อนบนเครื่องนี้หรือไม่ (lock file ต่อ PID) ---
+_INSTANCE_LOCK_FILE = "bot_instance.lock"
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except Exception:
+        return False
+    return True
+
+def check_single_instance() -> str:
+    """คืนข้อความเตือนถ้าพบบอทเก่ายังรันอยู่บนเครื่องเดียวกัน; คืน '' ถ้าปกติ"""
+    try:
+        old_pid = -1
+        if os.path.exists(_INSTANCE_LOCK_FILE):
+            try:
+                with open(_INSTANCE_LOCK_FILE, "r", encoding="utf-8") as f:
+                    old_pid = int(f.read().strip())
+            except (ValueError, IOError):
+                old_pid = -1
+        if old_pid > 0 and old_pid != os.getpid() and _pid_alive(old_pid):
+            return (
+                f"⚠️ พบล็อกบอทเก่า PID {old_pid} ยังรันอยู่บนเครื่องนี้ — "
+                "ถ้ารัน 2 ตัวด้วย token เดียวกันจะชน global 429 ทันที "
+                "ให้ปิดหน้าต่าง/โปรเซสตัวเก่าก่อน"
+            )
+        with open(_INSTANCE_LOCK_FILE, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except IOError:
+        pass
+    return ""
 
 
 # ============================================================
@@ -602,6 +712,9 @@ class QuestBot(commands.Bot):
         self.add_view(EditTimeView())
 
     async def on_ready(self):
+        instance_warn = check_single_instance()
+        if instance_warn:
+            print(instance_warn)
         print(f"✅ ล็อกอินแล้วในชื่อ {self.user} (ID: {self.user.id})")
         print(f"✅ รองรับหลายเซิร์ฟเวอร์! ในแต่ละเซิร์ฟเวอร์ ให้ Admin ใช้ /setup ตั้งค่า แล้วพิมพ์ !sync")
         print(f"📋 จำนวนเซิร์ฟเวอร์ที่บอทเข้าร่วม: {len(self.guilds)}")
@@ -839,7 +952,9 @@ if __name__ == "__main__":
         # 1) เปิดบอทได้แค่หน่วยเดียวต่อ token — ถ้ามีหน้าต่าง/เซิร์ฟเวอร์เก่ารันค้างอยู่ให้ปิดก่อน
         # 2) อย่ากด !sync / !clear_sync รัวในรอบเดียว
         # 3) ถ้าเพิ่งโดน 429 ให้รอประมาณ 5-15 นาทีแล้วค่อยเปิดใหม่
-        print("ℹ️ ควรรันบอทนี้เพียงหน่วยเดียวต่อ DISCORD_TOKEN เพื่อกัน Global Rate Limit (429)")
+        # โค้ดมี global HTTP guard อยู่แล้ว (เว้นจังหวะ + retry 429 ทุกจุด) แต่ตัวซ้อนกัน
+        # ของบอท 2 ตัวต่อ token ยังต้องปิดเองที่ระดับระบบ
+        print("ℹ️ กลไกกัน 429: global HTTP guard ทำงานอัตโนมัติทุก request; ควรรันบอทหน่วยเดียวต่อ DISCORD_TOKEN")
         if HAS_MYSERVER:
             server_on()
         bot.run(token)
