@@ -5,6 +5,7 @@ import io
 import time
 import asyncio
 import traceback
+import subprocess
 import aiohttp
 import discord
 import discord.http as discord_http
@@ -83,6 +84,15 @@ _LAST_HTTP_TS = 0.0
 _http_sem = asyncio.Semaphore(_HTTP_CONCURRENCY)
 _http_gap_lock = asyncio.Lock()
 
+# --- สถิติ request แบบเบา: ดูว่าจุดไหนยิงถี่ตอนโดน 429 (พิมพ์ทุก 60 วินาที) ---
+_RL_STATS = {"total": 0, "err429": 0, "routes": {}}
+
+def _rl_record(label: str, hit429: bool = False):
+    _RL_STATS["total"] += 1
+    if hit429:
+        _RL_STATS["err429"] += 1
+    _RL_STATS["routes"][label] = _RL_STATS["routes"].get(label, 0) + 1
+
 
 async def call_api(func, *args, label: str = "api", retries: int = 1, **kwargs):
     """Wrapper สำหรับจุดสำคัญ (log ชัดเจน); การ retry 429 จริงทำที่ global HTTP guard"""
@@ -134,7 +144,13 @@ def _install_global_http_guard() -> None:
 
         if urgent:
             # ข้าม queue ทันที: interaction ถ้าเลย 3 วินาทีจะหมดอายุ (Discord จะแจ้งว่าไม่ตอบสนอง)
-            return await original_request(self, route, *args, **kwargs)
+            _rl_record(label)
+            try:
+                return await original_request(self, route, *args, **kwargs)
+            except discord.HTTPException as e:
+                if getattr(e, "status", None) == 429:
+                    _rl_record(label, hit429=True)
+                raise
 
         async with _http_sem:
             async with _http_gap_lock:
@@ -145,11 +161,13 @@ def _install_global_http_guard() -> None:
                 _LAST_HTTP_TS = loop.time()
 
             for attempt in range(_HTTP_429_RETRIES):
+                _rl_record(label)
                 try:
                     return await original_request(self, route, *args, **kwargs)
                 except discord.HTTPException as e:
                     if getattr(e, "status", None) != 429:
                         raise
+                    _rl_record(label, hit429=True)
                     if attempt >= _HTTP_429_RETRIES - 1:
                         raise
                     retry_after = getattr(e, "retry_after", None)
@@ -202,12 +220,41 @@ def check_single_instance() -> str:
     return ""
 
 
+def list_other_local_bot_pids() -> list:
+    """Windows: หา python process ที่รันสคริปต์บอทเดียวกัน (ไม่นับตัวปัจจุบัน)
+    ใช้เตือนตอนเปิดว่ามีตัวเก่าค้างอยู่ไหม — เครื่องอื่น/hosting อีกเครื่องตรวจไม่ได้"""
+    if os.name != "nt":
+        return []
+    found = []
+    try:
+        ps_cmd = (
+            "Get-CimInstance Win32_Process | "
+            "Where-Object { $_.CommandLine -like '*quest_bot_multi_guild*' } | "
+            "Select-Object -ExpandProperty ProcessId"
+        )
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True, text=True, timeout=8,
+        )
+        for token in out.stdout.split():
+            if token.strip().isdigit() and int(token.strip()) != os.getpid():
+                found.append(int(token.strip()))
+    except Exception:
+        pass
+    return found
+
+
 # ============================================================
 # 🚨 Helper: จัดการ error ที่เกิดจากปุ่ม (View)
 # ============================================================
 async def _handle_view_error(interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
     print(f"[View Error] item={getattr(item, 'custom_id', '?')}: {type(error).__name__}: {error!r}")
     traceback.print_exception(type(error), error, error.__traceback__)
+
+    if isinstance(error, discord.HTTPException) and getattr(error, "status", None) == 429:
+        if throttle_error_send("view:global429", cooldown=60):
+            print("[429] global limit: ข้ามการส่งข้อความ error เพื่อไม่ยิง request เพิ่ม — รอ Discord ปลดล็อกแล้วลองใหม่")
+        return
 
     if isinstance(error, discord.Forbidden):
         msg = (
@@ -710,16 +757,38 @@ class QuestBot(commands.Bot):
     async def setup_hook(self):
         self.add_view(BookingView())
         self.add_view(EditTimeView())
+        self.loop.create_task(rl_stats_loop(), name="rl-stats")
 
     async def on_ready(self):
         instance_warn = check_single_instance()
         if instance_warn:
             print(instance_warn)
+        other_pids = list_other_local_bot_pids()
+        if other_pids:
+            print(
+                f"⚠️ พบ python process ที่รันสคริปต์บอทเดียวกัน PID {other_pids} บนเครื่องนี้ — "
+                "ปิดตัวเก่าใน Task Manager (python.exe) ก่อน; หลายตัวต่อ token เดียวกันยิ่งโดน global 429"
+            )
         print(f"✅ ล็อกอินแล้วในชื่อ {self.user} (ID: {self.user.id})")
         print(f"✅ รองรับหลายเซิร์ฟเวอร์! ในแต่ละเซิร์ฟเวอร์ ให้ Admin ใช้ /setup ตั้งค่า แล้วพิมพ์ !sync")
         print(f"📋 จำนวนเซิร์ฟเวอร์ที่บอทเข้าร่วม: {len(self.guilds)}")
 
 bot = QuestBot()
+
+
+async def rl_stats_loop():
+    """พิมพ์ยอด request และ 429 ย้อนหลังทุก 60 วินาที เพื่อดูว่าจุดไหนยิงถี่เวลาโดน limit"""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        await asyncio.sleep(60)
+        total = _RL_STATS["total"]
+        if total <= 0:
+            continue
+        top = sorted(_RL_STATS["routes"].items(), key=lambda kv: kv[1], reverse=True)[:5]
+        print(f"[RateLimit-60s] requests={total} 429={_RL_STATS['err429']} top_routes={top}")
+        _RL_STATS["total"] = 0
+        _RL_STATS["err429"] = 0
+        _RL_STATS["routes"].clear()
 
 
 # ============================================================
@@ -907,6 +976,11 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     original = getattr(error, "original", error)
     print(f"[Command Error] {type(original).__name__}: {original!r}")
     traceback.print_exception(type(original), original, original.__traceback__)
+
+    if isinstance(original, discord.HTTPException) and getattr(original, "status", None) == 429:
+        if throttle_error_send("cmd:global429", cooldown=60):
+            print("[429] global limit: ข้ามการส่งข้อความ error เพื่อไม่ยิง request เพิ่ม — รอ Discord ปลดล็อกแล้วลองใหม่")
+        return
 
     if isinstance(error, app_commands.MissingRole):
         msg = "⛔ คุณไม่มีสิทธิ์ใช้คำสั่งนี้"
