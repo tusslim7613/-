@@ -6,6 +6,7 @@ import time
 import asyncio
 import traceback
 import subprocess
+import shutil
 import aiohttp
 import discord
 import discord.http as discord_http
@@ -61,6 +62,61 @@ def update_guild_config(guild_id: int, **kwargs):
 
 
 # ============================================================
+# 💵 ระบบ junkcash ต่อเซิร์ฟเวอร์ + คำสั่งเคลียร์ (สำรองไฟล์ก่อนล้าง)
+# รูปแบบไฟล์: { guild_id: { user_id: ยอดจำนวนเต็ม } }
+# ============================================================
+JUNK_CASH_FILE = "junkcash.json"
+
+def load_junkcash() -> dict:
+    if os.path.exists(JUNK_CASH_FILE):
+        try:
+            with open(JUNK_CASH_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, IOError):
+            return {}
+    return {}
+
+def save_junkcash(data: dict):
+    with open(JUNK_CASH_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+
+def get_junkcash_balance(guild_id: int, user_id: int) -> int:
+    return int(load_junkcash().get(str(guild_id), {}).get(str(user_id), 0))
+
+def add_junkcash(guild_id: int, user_id: int, amount: int) -> int:
+    data = load_junkcash()
+    guild = data.setdefault(str(guild_id), {})
+    new_balance = max(0, int(guild.get(str(user_id), 0)) + int(amount))
+    guild[str(user_id)] = new_balance
+    save_junkcash(data)
+    return new_balance
+
+def clear_junkcash(guild_id: int, user_id: int = None) -> dict:
+    """user_id=None → ล้างทั้ง guild และเขียน backup ก่อนลบ; otherwise ตั้งคนเดียวเป็น 0"""
+    data = load_junkcash()
+    gid = str(guild_id)
+    if user_id is None:
+        backup_file = None
+        try:
+            backup_name = f"junkcash_backup_{time.strftime('%Y%m%d_%H%M%S')}.json"
+            with open(backup_name, "w", encoding="utf-8") as f:
+                json.dump(data.get(gid, {}), f, indent=2, ensure_ascii=False)
+            backup_file = backup_name
+        except IOError:
+            backup_file = None
+        cleared_users = list(data.get(gid, {}).keys())
+        data[gid] = {}
+        save_junkcash(data)
+        return {"mode": "guild", "cleared_users": cleared_users, "backup_file": backup_file}
+
+    before = int(data.get(gid, {}).get(str(user_id), 0))
+    data.setdefault(gid, {})[str(user_id)] = 0
+    save_junkcash(data)
+    return {"mode": "user", "cleared_users": [str(user_id)] if before else [], "before": before, "backup_file": None}
+
+
+# ============================================================
 # 🛟 กัน Rate Limit 429 (Too Many Requests / Global Rate Limit)
 # ============================================================
 # Discord แบ่ง 429 เป็น 2 แบบ:
@@ -92,6 +148,27 @@ def _rl_record(label: str, hit429: bool = False):
     if hit429:
         _RL_STATS["err429"] += 1
     _RL_STATS["routes"][label] = _RL_STATS["routes"].get(label, 0) + 1
+
+# นโยบายตาม X-RateLimit-Scope ของ Discord (docs: /developers/topics/rate-limits)
+# global = เกินรวมทั้งบอท (เพดานรวม 50 req/s) → นอนตาม retry_after นานได้
+# user   = per-bot/per-route bucket → retry สั้น ๆ
+# shared = per-resource bucket; 429 ชนิดนี้ไม่นับเข้า invalid quota จึงไม่ retry ถี่ ๆ
+_SCOPE_RETRY_MAX = {"global": 5, "user": 3, "shared": 1, "unknown": 3}
+_SCOPE_WAIT_CAP = {"global": 60.0, "user": 30.0, "shared": 10.0, "unknown": 30.0}
+
+def _rl_429_scope(e: discord.HTTPException) -> str:
+    """อ่าน X-RateLimit-Scope / X-RateLimit-Global จาก response header ของ 429"""
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        try:
+            scope = resp.headers.get("X-RateLimit-Scope")
+            if scope:
+                return str(scope).lower()
+            if resp.headers.get("X-RateLimit-Global"):
+                return "global"
+        except Exception:
+            pass
+    return "unknown"
 
 
 async def call_api(func, *args, label: str = "api", retries: int = 1, **kwargs):
@@ -160,7 +237,8 @@ def _install_global_http_guard() -> None:
                     await asyncio.sleep(_HTTP_GAP - gap)
                 _LAST_HTTP_TS = loop.time()
 
-            for attempt in range(_HTTP_429_RETRIES):
+            attempt = 0
+            while True:
                 _rl_record(label)
                 try:
                     return await original_request(self, route, *args, **kwargs)
@@ -168,16 +246,20 @@ def _install_global_http_guard() -> None:
                     if getattr(e, "status", None) != 429:
                         raise
                     _rl_record(label, hit429=True)
-                    if attempt >= _HTTP_429_RETRIES - 1:
+                    scope = _rl_429_scope(e)
+                    max_tries = min(_HTTP_429_RETRIES, _SCOPE_RETRY_MAX.get(scope, 3))
+                    if attempt >= max_tries - 1:
+                        print(f"[429:{scope}] {label} หมดจำนวนลอง ({max_tries} ครั้ง) — ยก error ให้ handler จัดการ")
                         raise
                     retry_after = getattr(e, "retry_after", None)
                     try:
                         wait = float(retry_after) if retry_after is not None else 5.0
                     except (TypeError, ValueError):
                         wait = 5.0
-                    wait = min(max(wait, 1.0), 60.0)
-                    print(f"[429-global] {label} ถูกจำกัดชั่วคราว รอ {wait:.1f} วินาที "
-                          f"แล้วลองใหม่ (ครั้งที่ {attempt + 1}/{_HTTP_429_RETRIES})")
+                    cap = _SCOPE_WAIT_CAP.get(scope, 30.0)
+                    wait = min(max(wait, 1.0), cap)
+                    attempt += 1
+                    print(f"[429:{scope}] {label} รอ {wait:.1f} วินาทีแล้วลองใหม่ (ครั้งที่ {attempt}/{max_tries})")
                     await asyncio.sleep(wait)
 
     client_cls.request = guarded_request
@@ -245,8 +327,89 @@ def list_other_local_bot_pids() -> list:
 
 
 # ============================================================
+# 🧹 ระบบเคลียร์ไฟล์ขยะในโฟลเดอร์บอท (เรียกด้วย !clean_junk)
+# ============================================================
+_BOT_DIR = os.path.dirname(os.path.abspath(__file__))
+# ชื่อไฟล์/นามสกุลที่ห้ามลบเด็ดขาด
+_KEEP_FILE_NAMES = {
+    ".env", ".env.example", "guild_configs.json",
+    "quest_bot_multi_guild.py", "quest_bot_STATE.md",
+    "MyServer.py", "requirements.txt",
+}
+_KEEP_SUFFIXES = (".py", ".json", ".md", ".html", ".css", ".js", ".svg", ".toml", ".txt")
+_JUNK_DIR_NAMES = {"__pycache__"}
+_JUNK_FILE_SUFFIXES = (".pyc", ".pyo", ".tmp", ".temp", ".bak", ".old", ".swp", ".log", ".download", ".part")
+_SKIP_SCAN_DIRS = {".git", ".skills", ".sessions", "node_modules", "status-marker"}
+_CLEANUP_INTERVAL_SEC = 1800  # เคลียร์อัตโนมัติทุก 30 นาที (เงียบใน terminal ไม่ส่งข้อความ Discord)
+
+def _dir_size(path: str) -> int:
+    total = 0
+    for dp, _, fnames in os.walk(path):
+        for fname in fnames:
+            try:
+                total += os.path.getsize(os.path.join(dp, fname))
+            except OSError:
+                pass
+    return total
+
+def clean_junk_files() -> dict:
+    """ลบเฉพาะไฟล์ขยะตามรายการ: ไม่แตะ .env, config, โค้ด, ไฟล์ extension และล็อกไฟล์บอท"""
+    removed_files = []
+    removed_dirs = []
+    freed = 0
+
+    for root, dirs, files in os.walk(_BOT_DIR):
+        dirs[:] = [d for d in dirs if d not in _SKIP_SCAN_DIRS]
+
+        for dirname in list(dirs):
+            if dirname in _JUNK_DIR_NAMES:
+                junk_path = os.path.join(root, dirname)
+                try:
+                    freed += _dir_size(junk_path)
+                    shutil.rmtree(junk_path, ignore_errors=True)
+                    removed_dirs.append(os.path.relpath(junk_path, _BOT_DIR))
+                    dirs.remove(dirname)
+                except Exception:
+                    pass
+
+        for fname in files:
+            if fname in _KEEP_FILE_NAMES:
+                continue
+            if fname.lower().endswith(_KEEP_SUFFIXES):
+                continue
+            if not fname.lower().endswith(_JUNK_FILE_SUFFIXES):
+                continue
+            path = os.path.join(root, fname)
+            try:
+                size = os.path.getsize(path)
+                os.remove(path)
+                removed_files.append(os.path.relpath(path, _BOT_DIR))
+                freed += size
+            except OSError:
+                pass
+
+    return {"files": removed_files, "dirs": removed_dirs, "bytes": freed}
+
+
+# ============================================================
 # 🚨 Helper: จัดการ error ที่เกิดจากปุ่ม (View)
 # ============================================================
+def _error_message_for(error: Exception) -> str:
+    """ข้อความ error มาตรฐานที่ใช้ร่วมกันทั้ง View และ Slash Command"""
+    if isinstance(error, discord.Forbidden):
+        return (
+            "⛔ บอทไม่มีสิทธิ์ดำเนินการนี้\n"
+            "สาเหตุที่พบบ่อย: บอทไม่มีสิทธิ์จัดการกระทู้/แก้ไขข้อความในห้องนี้ "
+            "ให้ตรวจสอบสิทธิ์ในห้อง Forum (คลิกขวาห้อง → Edit Channel → Permissions)"
+        )
+    if isinstance(error, discord.HTTPException):
+        return f"❌ Discord API Error: {error.status} — {error.text}"
+    return (
+        f"❌ เกิดข้อผิดพลาด: `{type(error).__name__}`\n"
+        f"รายละเอียด: {str(error)[:200]}\n\n"
+        "กรุณาส่งข้อความนี้ (พร้อม log ใน Terminal) ให้ผู้พัฒนาเพื่อตรวจสอบต่อ"
+    )
+
 async def _handle_view_error(interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
     print(f"[View Error] item={getattr(item, 'custom_id', '?')}: {type(error).__name__}: {error!r}")
     traceback.print_exception(type(error), error, error.__traceback__)
@@ -256,22 +419,7 @@ async def _handle_view_error(interaction: discord.Interaction, error: Exception,
             print("[429] global limit: ข้ามการส่งข้อความ error เพื่อไม่ยิง request เพิ่ม — รอ Discord ปลดล็อกแล้วลองใหม่")
         return
 
-    if isinstance(error, discord.Forbidden):
-        msg = (
-            "⛔ บอทไม่มีสิทธิ์ดำเนินการนี้\n"
-            "สาเหตุที่พบบ่อย: บอทไม่มีสิทธิ์จัดการกระทู้/แก้ไขข้อความในห้องนี้ "
-            "ให้ตรวจสอบสิทธิ์ของบอทในห้อง Forum นั้นๆ (คลิกขวาที่ห้อง → Edit Channel → Permissions)"
-        )
-    elif isinstance(error, discord.HTTPException):
-        msg = f"❌ Discord API Error: {error.status} — {error.text}"
-    else:
-        error_type = type(error).__name__
-        error_msg = str(error)[:200]
-        msg = (
-            f"❌ เกิดข้อผิดพลาด: `{error_type}`\n"
-            f"รายละเอียด: {error_msg}\n\n"
-            f"กรุณาส่งข้อความนี้ (พร้อม log ใน Terminal) ให้ผู้พัฒนาเพื่อตรวจสอบต่อ"
-        )
+    msg = _error_message_for(error)
 
     err_key = f"view:{getattr(item, 'custom_id', '?')}:{type(error).__name__}"
     if not throttle_error_send(err_key, cooldown=30):
@@ -302,6 +450,34 @@ def _pick_forum_tags(forum_channel: discord.ForumChannel) -> list:
             if keyword.lower() in tag.name.lower():
                 return [tag]
     return [pool[0]]
+
+def _resolve_board_tag(forum_channel: discord.ForumChannel, tag_id: str = None) -> list:
+    """เลือก Tag ตาม ID ที่ผู้ใช้ระบุ; ถ้าไม่มี/ผิดพลาดให้เลือกอัตโนมัติด้วย _pick_forum_tags"""
+    if tag_id:
+        try:
+            chosen = discord.utils.get(forum_channel.available_tags, id=int(tag_id))
+            if chosen:
+                return [chosen]
+        except (ValueError, TypeError):
+            pass
+    return _pick_forum_tags(forum_channel)
+
+
+async def _load_image_file(url: str = None, content: str = ""):
+    """ดาวน์โหลดรูป URL ภายนอกร่วมกันของ /create_quest และ BookingModal
+    คืน (discord.File|None, content); ถ้าใช้ไม่ได้จะต่อ URL ท้าย content เหมือนเดิม"""
+    if not url:
+        return None, content
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as resp:
+                if resp.status == 200:
+                    data = io.BytesIO(await resp.read())
+                    return discord.File(data, filename="quest_image.png"), content
+                content = f"{content}\n\n{url}"
+    except Exception:
+        content = f"{content}\n\n{url}"
+    return None, content
 
 async def _get_or_create_forum_tags(forum_channel: discord.ForumChannel, tag_names: list) -> list:
     """หา Tag จากชื่อ ถ้าไม่มีให้สร้างใหม่อัตโนมัติ (ใช้สำหรับตอนจองเควส 3 หัวข้อ)"""
@@ -359,6 +535,22 @@ def is_dm_role():
     return app_commands.check(predicate)
 
 
+# สิทธิ์ใช้ปุ่มแก้เวลา/จบเควส (รวมตรรกะที่เคยซ้ำสองปุ่มให้ใช้ตัวชุดเดียว)
+def _is_dm_user(interaction: discord.Interaction) -> bool:
+    dm_role_id = get_guild_config(interaction.guild_id).get("dm_role_id")
+    return bool(dm_role_id) and any(r.id == int(dm_role_id) for r in getattr(interaction.user, "roles", []))
+
+def _is_booking_owner(interaction: discord.Interaction) -> bool:
+    for line in (interaction.message.content or "").split("\n"):
+        if "**ผู้เล่นที่จอง:**" in line:
+            match = re.search(r"<@(\d+)>", line)
+            return bool(match and match.group(1) == str(interaction.user.id))
+    return False
+
+def _has_extra_end_role(interaction: discord.Interaction) -> bool:
+    return any(r.id in EXTRA_END_QUEST_ROLES for r in getattr(interaction.user, "roles", []))
+
+
 # ============================================================
 # 🛠️ Modal & View สำหรับการ "แก้ไขเวลา" และ "จบเควส"
 # ============================================================
@@ -376,21 +568,15 @@ class EditTimeModal(discord.ui.Modal, title="เลื่อน / แก้ไ�
         message = interaction.message
         thread = interaction.channel
 
-        old_content = message.content
-        lines = old_content.split('\n')
-        new_lines = []
-        for line in lines:
+        new_time = self.new_schedule.value
+        def _replace_time(line: str) -> str:
             if line.startswith("🗓️ **วันเวลาที่สะดวก:**"):
-                new_lines.append(f"🗓️ **วันเวลาที่สะดวก:** {self.new_schedule.value}")
-            else:
-                new_lines.append(line)
+                return f"🗓️ **วันเวลาที่สะดวก:** {new_time}"
+            return line
+        new_lines = [_replace_time(l) for l in (message.content or "").split('\n')]
+        new_lines = [l for l in new_lines if not l.startswith("✏️ **แก้ไขเวลาล่าสุด:**")]
+        new_lines.append(f"✏️ **แก้ไขเวลาล่าสุด:** {new_time} (โดย {interaction.user.display_name})")
         new_content = '\n'.join(new_lines)
-
-        history_line = f"✏️ **แก้ไขเวลาล่าสุด:** {self.new_schedule.value} (โดย {interaction.user.display_name})"
-        hist_lines = new_content.split('\n')
-        hist_lines = [l for l in hist_lines if not l.startswith("✏️ **แก้ไขเวลาล่าสุด:**")]
-        hist_lines.append(history_line)
-        new_content = '\n'.join(hist_lines)
 
         try:
             await call_api(message.edit, content=new_content, label="edit booking message")
@@ -435,20 +621,7 @@ class EditTimeView(discord.ui.View):
         custom_id="quest:edit_time"
     )
     async def edit_time_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        config = get_guild_config(interaction.guild_id)
-        dm_role_id = config.get("dm_role_id")
-        is_dm = bool(dm_role_id) and any(role.id == int(dm_role_id) for role in interaction.user.roles)
-
-        is_owner = False
-        content = interaction.message.content or ""
-        for line in content.split('\n'):
-            if "**ผู้เล่นที่จอง:**" in line:
-                match = re.search(r'<@(\d+)>', line)
-                if match and match.group(1) == str(interaction.user.id):
-                    is_owner = True
-                break
-
-        if not (is_owner or is_dm):
+        if not (_is_dm_user(interaction) or _is_booking_owner(interaction)):
             await interaction.response.send_message(
                 "❌ คุณไม่ใช่ผู้จองเควสนี้ หรือไม่ใช่ DM ไม่สามารถแก้ไขเวลาได้ครับ",
                 ephemeral=True
@@ -462,22 +635,7 @@ class EditTimeView(discord.ui.View):
         custom_id="quest:end_quest"
     )
     async def end_quest_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        config = get_guild_config(interaction.guild_id)
-        dm_role_id = config.get("dm_role_id")
-
-        is_dm = bool(dm_role_id) and any(role.id == int(dm_role_id) for role in interaction.user.roles)
-        has_extra_role = any(role.id in EXTRA_END_QUEST_ROLES for role in interaction.user.roles)
-
-        is_owner = False
-        content = interaction.message.content or ""
-        for line in content.split('\n'):
-            if "**ผู้เล่นที่จอง:**" in line:
-                match = re.search(r'<@(\d+)>', line)
-                if match and match.group(1) == str(interaction.user.id):
-                    is_owner = True
-                break
-
-        if not (is_dm or is_owner or has_extra_role):
+        if not (_is_dm_user(interaction) or _is_booking_owner(interaction) or _has_extra_end_role(interaction)):
             await interaction.response.send_message(
                 "❌ ปุ่มนี้ใช้ได้เฉพาะ DM, ผู้จองเควส, หรือผู้มีสิทธิ์เท่านั้น",
                 ephemeral=True
@@ -534,6 +692,12 @@ class TagSelectView(discord.ui.View):
         self.image_url = image_url
         self.selected_tags = []
 
+    async def _confirm_tag(self, interaction: discord.Interaction, select: discord.ui.Select):
+        self.selected_tags.append(select.values[0])
+        select.placeholder = f"✅ {select.values[0]}"
+        select.disabled = True
+        await interaction.response.edit_message(view=self)
+
     @discord.ui.select(
         placeholder="1. ประเภทเควส: One Shot / Short Adventure",
         options=[discord.SelectOption(label=opt, value=opt) for opt in QUEST_TYPE_OPTIONS],
@@ -541,10 +705,7 @@ class TagSelectView(discord.ui.View):
         min_values=1, max_values=1,
     )
     async def select_type(self, interaction: discord.Interaction, select: discord.ui.Select):
-        self.selected_tags.append(select.values[0])
-        select.placeholder = f"✅ {select.values[0]}"
-        select.disabled = True
-        await interaction.response.edit_message(view=self)
+        await self._confirm_tag(interaction, select)
 
     @discord.ui.select(
         placeholder="2. Payment: Donation / Payment",
@@ -553,10 +714,7 @@ class TagSelectView(discord.ui.View):
         min_values=1, max_values=1,
     )
     async def select_payment(self, interaction: discord.Interaction, select: discord.ui.Select):
-        self.selected_tags.append(select.values[0])
-        select.placeholder = f"✅ {select.values[0]}"
-        select.disabled = True
-        await interaction.response.edit_message(view=self)
+        await self._confirm_tag(interaction, select)
 
     @discord.ui.select(
         placeholder="3. Level: Lv. 1-4 / Lv. 5-10 / Lv. 11-16 / Lv. 17-20",
@@ -565,10 +723,7 @@ class TagSelectView(discord.ui.View):
         min_values=1, max_values=1,
     )
     async def select_tier(self, interaction: discord.Interaction, select: discord.ui.Select):
-        self.selected_tags.append(select.values[0])
-        select.placeholder = f"✅ {select.values[0]}"
-        select.disabled = True
-        await interaction.response.edit_message(view=self)
+        await self._confirm_tag(interaction, select)
 
     @discord.ui.button(
         label="ถัดไป → กรอกเวลา",
@@ -642,18 +797,7 @@ class BookingModal(discord.ui.Modal, title="จองเควส"):
             f"📜 **รายละเอียดเควส:**\n{self.quest_description}"
         )
 
-        file_to_send = None
-        if self.image_url:
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(self.image_url) as resp:
-                        if resp.status == 200:
-                            data = io.BytesIO(await resp.read())
-                            file_to_send = discord.File(data, filename="quest_image.png")
-                        else:
-                            content += f"\n\n{self.image_url}"
-            except Exception:
-                content += f"\n\n{self.image_url}"
+        file_to_send, content = await _load_image_file(self.image_url, content)
 
         # หากผู้เล่นกรอกเวลา ให้แสดงเวลาไว้หน้าชื่อกระทู้ด้วย
         if schedule_text:
@@ -757,7 +901,8 @@ class QuestBot(commands.Bot):
     async def setup_hook(self):
         self.add_view(BookingView())
         self.add_view(EditTimeView())
-        self.loop.create_task(rl_stats_loop(), name="rl-stats")
+        self.loop.create_task(_periodic_loop("RateLimit", 60, 0, _rl_stats_tick), name="rl-stats")
+        self.loop.create_task(_periodic_loop("AutoClean", _CLEANUP_INTERVAL_SEC, 5, _cleanup_tick), name="auto-cleanup")
 
     async def on_ready(self):
         instance_warn = check_single_instance()
@@ -776,19 +921,37 @@ class QuestBot(commands.Bot):
 bot = QuestBot()
 
 
-async def rl_stats_loop():
-    """พิมพ์ยอด request และ 429 ย้อนหลังทุก 60 วินาที เพื่อดูว่าจุดไหนยิงถี่เวลาโดน limit"""
+async def _rl_stats_tick():
+    """พิมพ์ยอด request และ 429 ย้อนหลัง 60 วินาที (ดูว่าจุดไหนยิงถี่)"""
+    total = _RL_STATS["total"]
+    if total <= 0:
+        return
+    top = sorted(_RL_STATS["routes"].items(), key=lambda kv: kv[1], reverse=True)[:5]
+    print(f"[RateLimit-60s] requests={total} 429={_RL_STATS['err429']} top_routes={top}")
+    _RL_STATS["total"] = 0
+    _RL_STATS["err429"] = 0
+    _RL_STATS["routes"].clear()
+
+async def _cleanup_tick():
+    """เคลียร์ไฟล์ขยะเงียบ ๆ; เขียน log เฉพาะตอนลบได้จริง ไม่ยิง request ใน Discord"""
+    result = clean_junk_files()
+    if result["files"] or result["dirs"]:
+        print(
+            f"[AutoClean] ลบ {len(result['files'])} ไฟล์ / {len(result['dirs'])} โฟลเดอร์ "
+            f"คืน {result['bytes'] / 1048576:.2f} MB"
+        )
+
+async def _periodic_loop(name: str, interval: int, initial_delay: int, tick):
+    """งานประจำเบา ๆ: รอ bot พร้อม, ทำซ้ำทุก interval, ถ้าเจอ error รอบเดียวข้ามแล้วต่อไป"""
     await bot.wait_until_ready()
+    if initial_delay:
+        await asyncio.sleep(initial_delay)
     while not bot.is_closed():
-        await asyncio.sleep(60)
-        total = _RL_STATS["total"]
-        if total <= 0:
-            continue
-        top = sorted(_RL_STATS["routes"].items(), key=lambda kv: kv[1], reverse=True)[:5]
-        print(f"[RateLimit-60s] requests={total} 429={_RL_STATS['err429']} top_routes={top}")
-        _RL_STATS["total"] = 0
-        _RL_STATS["err429"] = 0
-        _RL_STATS["routes"].clear()
+        try:
+            await tick()
+        except Exception as e:
+            print(f"[{name}] ข้ามรอบนี้: {e!r}")
+        await asyncio.sleep(interval)
 
 
 # ============================================================
@@ -819,6 +982,29 @@ async def clear_sync(ctx):
         )
     except Exception as e:
         await ctx.send(f"❌ เกิดข้อผิดพลาด: {e}")
+
+@bot.command(name="clean_junk", aliases=["clear_junk", "clean"])
+@commands.is_owner()
+async def clean_junk(ctx):
+    """ลบไฟล์ขยะในโฟลเดอร์บอท: __pycache__, .pyc/.bak/.tmp/.log ฯลฯ (ไม่แตะ .env/config/โค้ด)"""
+    await ctx.send("🧹 กำลังตรวจไฟล์ขยะในโฟลเดอร์บอท...")
+    result = clean_junk_files()
+    files = result["files"]
+    dirs = result["dirs"]
+    if not files and not dirs:
+        await ctx.send("✅ ไม่พบไฟล์ขยะ — โฟลเดอร์บอทสะอาดอยู่แล้ว")
+        return
+    lines = []
+    if dirs:
+        preview = ", ".join(dirs[:10])
+        more = f" ...และอีก {len(dirs) - 10} โฟลเดอร์" if len(dirs) > 10 else ""
+        lines.append(f"📁 ลบโฟลเดอร์ {len(dirs)}: {preview}{more}")
+    if files:
+        preview = ", ".join(os.path.basename(f) for f in files[:15])
+        more = f" ...และอีก {len(files) - 15} ไฟล์" if len(files) > 15 else ""
+        lines.append(f"📄 ลบไฟล์ {len(files)}: {preview}{more}")
+    lines.append(f"💾 คืนพื้นที่ประมาณ {result['bytes'] / 1048576:.2f} MB")
+    await ctx.send("🧹 เคลียร์ไฟล์ขยะเสร็จแล้ว:\n" + "\n".join(lines))
 
 
 # ============================================================
@@ -868,6 +1054,55 @@ async def show_config(interaction: discord.Interaction):
     lines.append(f"📌 ห้อง Join เควส: {join_forum.mention if join_forum else '❌ ไม่พบห้อง (ตั้งค่าใหม่ด้วย /setup)'}")
     lines.append(f"👑 DM Role: {dm_role.mention if dm_role else '❌ ไม่พบ Role (ตั้งค่าใหม่ด้วย /setup)'}")
     await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+# ============================================================
+# 💵 Slash: ระบบ junkcash (ดูยอด / ปรับ / เคลียร์)
+# ============================================================
+@bot.tree.command(name="junkcash", description="ดูยอด junkcash ของตัวเองหรือผู้อื่น")
+@app_commands.describe(user="เลือกผู้ใช้ที่จะดู (เว้นว่าง = ตัวเอง)")
+@app_commands.guild_only()
+async def junkcash_balance(interaction: discord.Interaction, user: discord.User = None):
+    target = user or interaction.user
+    balance = get_junkcash_balance(interaction.guild_id, target.id)
+    await interaction.response.send_message(
+        f"💵 {target.mention} มี junkcash: **{balance:,}**",
+        ephemeral=True,
+    )
+
+@bot.tree.command(name="junkcash_add", description="ปรับยอด junkcash ของผู้ใช้ (แอดมิน)")
+@app_commands.describe(user="ผู้ใช้ที่จะปรับ", amount="จำนวนบวกหรือลบ เช่น 50 หรือ -20")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def junkcash_add(interaction: discord.Interaction, user: discord.User, amount: int):
+    new_balance = add_junkcash(interaction.guild_id, user.id, amount)
+    await interaction.response.send_message(
+        f"✅ ปรับยอดของ {user.mention} เป็น **{new_balance:,}** junkcash",
+        ephemeral=True,
+    )
+
+@bot.tree.command(name="clear_junkcash", description="เคลียร์ยอด junkcash (ล้างทั้งเซิร์ฟเวอร์จะ backup ก่อน)")
+@app_commands.describe(user="เลือกเพื่อล้างเฉพาะคนนี้; เว้นว่าง = ล้างทั้งเซิร์ฟเวอร์")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.guild_only()
+async def clear_junkcash_cmd(interaction: discord.Interaction, user: discord.User = None):
+    await interaction.response.defer(ephemeral=True)
+    result = clear_junkcash(interaction.guild_id, user.id if user else None)
+
+    if result["mode"] == "guild":
+        msg = (
+            f"🧹 เคลียร์ junkcash ทั้งเซิร์ฟเวอร์แล้ว "
+            f"({len(result['cleared_users'])} ผู้ใช้)"
+        )
+        if result.get("backup_file"):
+            msg += f"\n💾 สำรองข้อมูลเดิมไว้ที่ `{result['backup_file']}` ในโฟลเดอร์บอท"
+    else:
+        mention = user.mention if user else "ผู้ใช้"
+        msg = (
+            f"🧹 ตั้งยอด junkcash ของ {mention} เป็น 0 "
+            f"(เดิม {result.get('before', 0):,})"
+        )
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 # ============================================================
@@ -928,20 +1163,10 @@ async def create_quest(
 
     file_to_send = None
     if image_file:
-        if any(image_file.filename.lower().endswith(ext) for ext in ['.png', '.jpg', '.jpeg', '.gif', '.webp']):
+        if any(image_file.filename.lower().endswith(ext) for ext in ('.png', '.jpg', '.jpeg', '.gif', '.webp')):
             file_to_send = await image_file.to_file()
-    elif image_url:
-        if image_url.startswith(("http://", "https://")):
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(image_url) as resp:
-                        if resp.status == 200:
-                            data = io.BytesIO(await resp.read())
-                            file_to_send = discord.File(data, filename="quest_image.png")
-                        else:
-                            content += f"\n\n{image_url}"
-            except Exception:
-                content += f"\n\n{image_url}"
+    elif image_url and image_url.startswith(("http://", "https://")):
+        file_to_send, content = await _load_image_file(image_url, content)
 
     kwargs = {
         "name": title,
@@ -949,15 +1174,7 @@ async def create_quest(
         "view": BookingView()
     }
 
-    if quest_tag:
-        try:
-            tag_id = int(quest_tag)
-            chosen = discord.utils.get(board_forum.available_tags, id=tag_id)
-            applied_tags = [chosen] if chosen else _pick_forum_tags(board_forum)
-        except (ValueError, TypeError):
-            applied_tags = _pick_forum_tags(board_forum)
-    else:
-        applied_tags = _pick_forum_tags(board_forum)
+    applied_tags = _resolve_board_tag(board_forum, quest_tag)
 
     if applied_tags:
         kwargs["applied_tags"] = applied_tags
@@ -988,22 +1205,8 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
         msg = "⛔ คำสั่งนี้ใช้ได้เฉพาะผู้ดูแลเซิร์ฟเวอร์ (มีสิทธิ์ Manage Server) เท่านั้น"
     elif isinstance(error, app_commands.CheckFailure):
         msg = f"⛔ {error}"
-    elif isinstance(original, discord.Forbidden):
-        msg = (
-            "⛔ บอทไม่มีสิทธิ์ดำเนินการนี้\n"
-            "สาเหตุที่พบบ่อย: บอทไม่มีสิทธิ์สร้าง/จัดการกระทู้ในห้องนั้นๆ "
-            "ให้ตรวจสอบสิทธิ์ของบอทในห้อง Forum นั้น (คลิกขวาที่ห้อง → Edit Channel → Permissions)"
-        )
-    elif isinstance(original, discord.HTTPException):
-        msg = f"❌ Discord API Error: {original.status} — {original.text}"
     else:
-        error_type = type(original).__name__
-        error_msg = str(original)[:200]
-        msg = (
-            f"❌ เกิดข้อผิดพลาด: `{error_type}`\n"
-            f"รายละเอียด: {error_msg}\n\n"
-            f"กรุณาส่งข้อความนี้ (พร้อม log ใน Terminal) ให้ผู้พัฒนาเพื่อตรวจสอบต่อ"
-        )
+        msg = _error_message_for(original)
 
     err_key = f"cmd:{getattr(interaction.command, 'name', '?')}:{type(original).__name__}"
     if not throttle_error_send(err_key, cooldown=60):
